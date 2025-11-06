@@ -17,6 +17,7 @@ const ProfileModal: React.FC<ProfileModalProps> = ({ onClose, user, onSave }) =>
   });
   const [imagePreview, setImagePreview] = useState<string | null>(null);
   const [selectedFile, setSelectedFile] = useState<File | null>(null);
+  const [isUploading, setIsUploading] = useState(false);
   const fileInputRef = useRef<HTMLInputElement>(null);
 
   useEffect(() => {
@@ -28,16 +29,54 @@ const ProfileModal: React.FC<ProfileModalProps> = ({ onClose, user, onSave }) =>
     };
   }, [imagePreview]);
 
-  const handleFileChange = (event: React.ChangeEvent<HTMLInputElement>) => {
+  const handleFileChange = async (event: React.ChangeEvent<HTMLInputElement>) => {
     const file = event.target.files?.[0];
-    if (file && file.type.startsWith('image/')) {
+    if (!file || !file.type.startsWith('image/')) {
+        alert("Por favor, selecione um arquivo de imagem válido.");
+        return;
+    }
+
+    try {
+        setIsUploading(true);
         setSelectedFile(file);
+        
+        // Mostrar preview imediatamente
         if (imagePreview) {
             URL.revokeObjectURL(imagePreview);
         }
-        setImagePreview(URL.createObjectURL(file));
-    } else {
-        alert("Por favor, selecione um arquivo de imagem válido.");
+        const preview = URL.createObjectURL(file);
+        setImagePreview(preview);
+
+        // Fazer upload automaticamente
+        const formDataUpload = new FormData();
+        formDataUpload.append('profileImage', file);
+        
+        const uploadResponse = await axios.post('/api/profile/upload-image', formDataUpload, {
+          headers: {
+            'Authorization': `Bearer ${localStorage.getItem('token')}`,
+            'Content-Type': 'multipart/form-data'
+          }
+        });
+        
+        if (uploadResponse.data.success) {
+          // Atualizar o usuário imediatamente
+          const updatedUser = {
+            ...user,
+            avatar: uploadResponse.data.imageUrl,
+          };
+          onSave(updatedUser);
+        }
+    } catch (error) {
+      console.error('Erro ao fazer upload da imagem:', error);
+      alert('Erro ao fazer upload da imagem. Tente novamente.');
+      // Reverter preview em caso de erro
+      if (imagePreview) {
+        URL.revokeObjectURL(imagePreview);
+      }
+      setImagePreview(null);
+      setSelectedFile(null);
+    } finally {
+      setIsUploading(false);
     }
   };
 
@@ -48,28 +87,11 @@ const ProfileModal: React.FC<ProfileModalProps> = ({ onClose, user, onSave }) =>
 
   const handleSaveChanges = async () => {
     try {
-      let profileImageUrl = user.avatar;
-      
-      if (selectedFile) {
-        const formDataUpload = new FormData();
-        formDataUpload.append('profileImage', selectedFile);
-        
-        const uploadResponse = await axios.post('/api/profile/upload-image', formDataUpload, {
-          headers: {
-            'Authorization': `Bearer ${localStorage.getItem('token')}`,
-            'Content-Type': 'multipart/form-data'
-          }
-        });
-        
-        if (uploadResponse.data.success) {
-          profileImageUrl = uploadResponse.data.imageUrl;
-        }
-      }
-      
+      // A imagem já foi enviada automaticamente, só precisamos atualizar o nome
       await axios.put('/api/profile', {
         name: formData.name,
         bio: '',
-        profile_image_url: profileImageUrl
+        profile_image_url: user.avatar
       }, {
         headers: {
           'Authorization': `Bearer ${localStorage.getItem('token')}`
@@ -80,15 +102,8 @@ const ProfileModal: React.FC<ProfileModalProps> = ({ onClose, user, onSave }) =>
         ...user,
         name: formData.name,
         email: formData.email,
-        avatar: profileImageUrl,
       };
       onSave(updatedUser);
-      
-      let message = "Alterações salvas com sucesso!";
-      if (selectedFile) {
-          message = `Nova imagem de perfil "${selectedFile.name}" salva!`;
-      }
-      alert(message);
       onClose();
     } catch (error) {
       console.error('Erro ao salvar perfil:', error);
@@ -120,19 +135,29 @@ const ProfileModal: React.FC<ProfileModalProps> = ({ onClose, user, onSave }) =>
                     alt="Foto de perfil" 
                     className="w-28 h-28 rounded-full object-cover border-2 border-zinc-700" 
                 />
-                <button 
-                    onClick={() => fileInputRef.current?.click()}
-                    className="absolute inset-0 bg-black/60 rounded-full flex items-center justify-center opacity-0 group-hover:opacity-100 transition-opacity duration-300 focus:outline-none focus:ring-2 focus:ring-offset-2 focus:ring-offset-black focus:ring-zinc-500"
-                    aria-label="Alterar foto de perfil"
-                >
-                    <CameraIcon className="w-8 h-8 text-white" />
-                </button>
+                {isUploading ? (
+                  <div className="absolute inset-0 bg-black/80 rounded-full flex items-center justify-center">
+                    <div className="flex flex-col items-center gap-2">
+                      <div className="animate-spin rounded-full h-8 w-8 border-b-2 border-white"></div>
+                      <span className="text-xs text-white">Salvando...</span>
+                    </div>
+                  </div>
+                ) : (
+                  <button 
+                      onClick={() => fileInputRef.current?.click()}
+                      className="absolute inset-0 bg-black/60 rounded-full flex items-center justify-center opacity-0 group-hover:opacity-100 transition-opacity duration-300 focus:outline-none focus:ring-2 focus:ring-offset-2 focus:ring-offset-black focus:ring-zinc-500"
+                      aria-label="Alterar foto de perfil"
+                  >
+                      <CameraIcon className="w-8 h-8 text-white" />
+                  </button>
+                )}
                 <input 
                     type="file" 
                     ref={fileInputRef}
                     onChange={handleFileChange}
                     accept="image/png, image/jpeg, image/webp"
                     className="hidden"
+                    disabled={isUploading}
                 />
             </div>
           </div>
