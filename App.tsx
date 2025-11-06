@@ -137,7 +137,7 @@ function App() {
       case 'comunidade':
         return <CommunityView />;
       case 'admin':
-        return user.role === 'admin' ? <AdminView /> : <div>Acesso negado</div>;
+        return user.role === 'admin' ? <AdminView /> : <div className="flex items-center justify-center h-full text-red-400">Acesso negado</div>;
       default:
         if (coursesLoading) {
           return (
