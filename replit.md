@@ -8,6 +8,8 @@ R4 Academy is a React-based AI application powered by Google Gemini. It provides
 ### Tech Stack
 - **Frontend Framework**: React 19.2.0 with TypeScript
 - **Build Tool**: Vite 6.2.0
+- **Backend**: Node.js with Express
+- **Database**: PostgreSQL (Neon) with Drizzle ORM
 - **AI Integration**: Google Gemini API (@google/genai)
 - **Styling**: TailwindCSS (via CDN)
 
@@ -56,9 +58,35 @@ npm run build
 npm run dev
 ```
 
+## Database Architecture
+
+### PostgreSQL Database (Profissional)
+A plataforma utiliza um banco de dados PostgreSQL gerenciado pelo Neon, oferecendo:
+- **Alta Performance**: Conexões via WebSocket para baixa latência
+- **Escalabilidade**: Suporta crescimento de usuários e dados
+- **Confiabilidade**: Backups automáticos e alta disponibilidade
+- **ORM Moderno**: Drizzle ORM para type-safety e produtividade
+
+### Tabelas do Banco de Dados
+- `users` - Usuários da plataforma (auth + dados básicos)
+- `user_profiles` - Perfis de usuário (bio, foto de perfil)
+- `subscriptions` - Assinaturas e planos dos usuários
+- `courses` - Cursos disponíveis na plataforma
+- `lessons` - Aulas dos cursos
+- `lesson_progress` - Progresso dos usuários nas aulas
+- `ai_chat_history` - Histórico de conversas com IA
+- `user_uploads` - Arquivos enviados pelos usuários
+
+### Scripts de Banco de Dados
+- `npm run db:push` - Sincroniza schema com banco de dados
+- `npm run db:studio` - Interface visual do banco (Drizzle Studio)
+
 ## Recent Changes
 - **2025-11-06**: Full platform implementation and bug fixes
-  - Backend API with Express, JWT authentication, SQLite database
+  - Backend API with Express, JWT authentication
+  - **PostgreSQL Database Migration**: Migrated from SQLite to PostgreSQL with Drizzle ORM for professional, scalable database management
+  - **Instant Profile Photo Upload**: Profile photos now upload immediately upon selection without requiring confirmation
+  - Professional database schema with proper relations and type-safety
   - Complete database schema (users, subscriptions, courses, lessons, progress, chat history)
   - Cakto payment integration with secure webhook verification
   - Frontend authentication system with React Context

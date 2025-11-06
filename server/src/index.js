@@ -6,6 +6,7 @@ import path from 'path';
 import { fileURLToPath } from 'url';
 import fs from 'fs';
 import db from './database.js';
+import { dbHelpers } from './db-helpers.js';
 import { generateToken, verifyToken, requireAdmin, checkSubscription } from './auth.js';
 
 const __filename = fileURLToPath(import.meta.url);
@@ -19,7 +20,7 @@ const CAKTO_WEBHOOK_SECRET = process.env.CAKTO_WEBHOOK_SECRET || 'change-this-se
 
 app.use(cors());
 
-app.post('/api/webhooks/cakto', express.raw({ type: 'application/json' }), (req, res) => {
+app.post('/api/webhooks/cakto', express.raw({ type: 'application/json' }), async (req, res) => {
   try {
     const signature = req.headers['x-cakto-signature'];
     const secret = CAKTO_WEBHOOK_SECRET;
@@ -35,26 +36,17 @@ app.post('/api/webhooks/cakto', express.raw({ type: 'application/json' }), (req,
       const customerEmail = payload.customer?.email;
       
       if (customerEmail) {
-        const user = db.prepare('SELECT * FROM users WHERE email = ?').get(customerEmail);
+        const user = await dbHelpers.getUserByEmail(customerEmail);
         
         if (user) {
-          const existing = db.prepare('SELECT * FROM subscriptions WHERE user_id = ?').get(user.id);
-          
           const expiresAt = new Date();
           expiresAt.setMonth(expiresAt.getMonth() + 1);
           
-          if (existing) {
-            db.prepare(`
-              UPDATE subscriptions 
-              SET status = 'active', expires_at = ?, plan_type = 'premium' 
-              WHERE user_id = ?
-            `).run(expiresAt.toISOString(), user.id);
-          } else {
-            db.prepare(`
-              INSERT INTO subscriptions (user_id, status, plan_type, expires_at) 
-              VALUES (?, 'active', 'premium', ?)
-            `).run(user.id, expiresAt.toISOString());
-          }
+          await dbHelpers.updateSubscription(user.id, {
+            status: 'active',
+            planType: 'premium',
+            expiresAt,
+          });
           
           console.log(`Subscription activated for user ${user.email}`);
         }
@@ -112,7 +104,7 @@ app.post('/api/auth/register', async (req, res) => {
       return res.status(400).json({ error: 'All fields are required' });
     }
 
-    const existingUser = db.prepare('SELECT * FROM users WHERE email = ?').get(email);
+    const existingUser = await dbHelpers.getUserByEmail(email);
     if (existingUser) {
       return res.status(400).json({ error: 'Email already registered' });
     }
@@ -120,18 +112,12 @@ app.post('/api/auth/register', async (req, res) => {
     const passwordHash = await bcrypt.hash(password, 10);
     const role = ADMIN_EMAILS.includes(email) ? 'admin' : 'user';
 
-    const result = db.prepare(
-      'INSERT INTO users (name, email, password_hash, role) VALUES (?, ?, ?, ?)'
-    ).run(name, email, passwordHash, role);
+    const user = await dbHelpers.createUser({ name, email, passwordHash, role });
+    await dbHelpers.createUserProfile(user.id);
 
-    db.prepare(
-      'INSERT INTO user_profiles (user_id) VALUES (?)'
-    ).run(result.lastInsertRowid);
-
-    const user = { id: result.lastInsertRowid, name, email, role };
     const token = generateToken(user);
 
-    res.json({ user: { ...user, password: undefined }, token });
+    res.json({ user: { id: user.id, name: user.name, email: user.email, role: user.role }, token });
   } catch (error) {
     console.error('Register error:', error);
     res.status(500).json({ error: 'Registration failed' });
@@ -143,20 +129,20 @@ app.post('/api/auth/login', async (req, res) => {
     const { email, password } = req.body;
     console.log(`[Login] Attempt for email: ${email}`);
 
-    const user = db.prepare('SELECT * FROM users WHERE email = ?').get(email);
+    const user = await dbHelpers.getUserByEmail(email);
     if (!user) {
       console.log(`[Login] User not found: ${email}`);
       return res.status(401).json({ error: 'Invalid credentials' });
     }
 
-    const validPassword = await bcrypt.compare(password, user.password_hash);
+    const validPassword = await bcrypt.compare(password, user.passwordHash);
     if (!validPassword) {
       console.log(`[Login] Invalid password for: ${email}`);
       return res.status(401).json({ error: 'Invalid credentials' });
     }
 
     const token = generateToken(user);
-    const { password_hash, ...userWithoutPassword } = user;
+    const { passwordHash, ...userWithoutPassword } = user;
     
     console.log(`[Login] Success for user ${user.id} (${email})`);
     res.json({ user: userWithoutPassword, token });
@@ -166,33 +152,36 @@ app.post('/api/auth/login', async (req, res) => {
   }
 });
 
-app.get('/api/auth/me', verifyToken, (req, res) => {
+app.get('/api/auth/me', verifyToken, async (req, res) => {
   try {
-    const user = db.prepare('SELECT id, name, email, role FROM users WHERE id = ?').get(req.user.id);
+    const user = await dbHelpers.getUserById(req.user.id);
     if (!user) {
       console.log(`[Auth/Me] User not found in database: ${req.user.id}`);
       return res.status(404).json({ error: 'User not found' });
     }
+    const { passwordHash, ...userData } = user;
     console.log(`[Auth/Me] Returning user data for ${user.id} (${user.email})`);
-    res.json({ user });
+    res.json({ user: userData });
   } catch (error) {
     console.error('[Auth/Me] Error:', error);
     res.status(500).json({ error: 'Failed to get user data' });
   }
 });
 
-app.get('/api/profile', verifyToken, (req, res) => {
-  const profile = db.prepare(`
-    SELECT u.id, u.name, u.email, u.role, up.profile_image_url, up.bio
-    FROM users u
-    LEFT JOIN user_profiles up ON u.id = up.user_id
-    WHERE u.id = ?
-  `).get(req.user.id);
-  
-  res.json(profile);
+app.get('/api/profile', verifyToken, async (req, res) => {
+  try {
+    const profile = await dbHelpers.getUserProfile(req.user.id);
+    if (!profile) {
+      return res.status(404).json({ error: 'Profile not found' });
+    }
+    res.json(profile);
+  } catch (error) {
+    console.error('[Profile] Error:', error);
+    res.status(500).json({ error: 'Failed to get profile' });
+  }
 });
 
-app.post('/api/profile/upload-image', verifyToken, upload.single('profileImage'), (req, res) => {
+app.post('/api/profile/upload-image', verifyToken, upload.single('profileImage'), async (req, res) => {
   try {
     if (!req.file) {
       return res.status(400).json({ error: 'Nenhuma imagem foi enviada' });
@@ -200,15 +189,7 @@ app.post('/api/profile/upload-image', verifyToken, upload.single('profileImage')
     
     const imageUrl = `/uploads/${req.file.filename}`;
     
-    const existingProfile = db.prepare('SELECT * FROM user_profiles WHERE user_id = ?').get(req.user.id);
-    
-    if (existingProfile) {
-      db.prepare('UPDATE user_profiles SET profile_image_url = ? WHERE user_id = ?')
-        .run(imageUrl, req.user.id);
-    } else {
-      db.prepare('INSERT INTO user_profiles (user_id, profile_image_url) VALUES (?, ?)')
-        .run(req.user.id, imageUrl);
-    }
+    await dbHelpers.updateUserProfile(req.user.id, { profileImageUrl: imageUrl });
     
     console.log(`[Profile Image] User ${req.user.id} uploaded new profile image: ${imageUrl}`);
     res.json({ success: true, imageUrl });
@@ -218,38 +199,37 @@ app.post('/api/profile/upload-image', verifyToken, upload.single('profileImage')
   }
 });
 
-app.put('/api/profile', verifyToken, (req, res) => {
-  const { name, bio, profile_image_url } = req.body;
-  
-  db.prepare('UPDATE users SET name = ? WHERE id = ?').run(name, req.user.id);
-  
-  const existingProfile = db.prepare('SELECT * FROM user_profiles WHERE user_id = ?').get(req.user.id);
-  
-  if (existingProfile) {
-    db.prepare('UPDATE user_profiles SET bio = ?, profile_image_url = ? WHERE user_id = ?')
-      .run(bio || null, profile_image_url || null, req.user.id);
-  } else {
-    db.prepare('INSERT INTO user_profiles (user_id, bio, profile_image_url) VALUES (?, ?, ?)')
-      .run(req.user.id, bio || null, profile_image_url || null);
+app.put('/api/profile', verifyToken, async (req, res) => {
+  try {
+    const { name, bio, profile_image_url } = req.body;
+    
+    await dbHelpers.updateUser(req.user.id, { name });
+    await dbHelpers.updateUserProfile(req.user.id, { bio, profileImageUrl: profile_image_url });
+    
+    res.json({ success: true });
+  } catch (error) {
+    console.error('[Profile] Update error:', error);
+    res.status(500).json({ error: 'Failed to update profile' });
   }
-  
-  res.json({ success: true });
 });
 
-app.get('/api/subscription/status', verifyToken, (req, res) => {
-  const subscription = db.prepare(
-    'SELECT * FROM subscriptions WHERE user_id = ?'
-  ).get(req.user.id);
-  
-  res.json({
-    hasSubscription: subscription?.status === 'active',
-    subscription: subscription || null
-  });
+app.get('/api/subscription/status', verifyToken, async (req, res) => {
+  try {
+    const subscription = await dbHelpers.getSubscription(req.user.id);
+    
+    res.json({
+      hasSubscription: subscription?.status === 'active',
+      subscription: subscription || null
+    });
+  } catch (error) {
+    console.error('[Subscription] Error:', error);
+    res.status(500).json({ error: 'Failed to get subscription status' });
+  }
 });
 
 app.post('/api/payment/create-checkout', verifyToken, async (req, res) => {
   try {
-    const user = db.prepare('SELECT * FROM users WHERE id = ?').get(req.user.id);
+    const user = await dbHelpers.getUserById(req.user.id);
     
     const checkoutUrl = `https://pay.cakto.com.br/checkout?product_id=${process.env.CAKTO_PRODUCT_ID || 'PRODUCT_ID'}&customer_email=${encodeURIComponent(user.email)}&customer_name=${encodeURIComponent(user.name)}`;
     
@@ -261,144 +241,150 @@ app.post('/api/payment/create-checkout', verifyToken, async (req, res) => {
 });
 
 
-app.get('/api/courses', verifyToken, (req, res) => {
-  const courses = db.prepare(`
-    SELECT c.*, COUNT(l.id) as lesson_count
-    FROM courses c
-    LEFT JOIN lessons l ON c.id = l.course_id
-    GROUP BY c.id
-    ORDER BY c.created_at DESC
-  `).all();
-  
-  res.json(courses);
+app.get('/api/courses', verifyToken, async (req, res) => {
+  try {
+    const courses = await dbHelpers.getAllCourses();
+    res.json(courses);
+  } catch (error) {
+    console.error('[Courses] Error:', error);
+    res.status(500).json({ error: 'Failed to get courses' });
+  }
 });
 
-app.post('/api/courses', verifyToken, requireAdmin, (req, res) => {
-  const { title, description, thumbnail_url } = req.body;
-  
-  const result = db.prepare(
-    'INSERT INTO courses (title, description, thumbnail_url) VALUES (?, ?, ?)'
-  ).run(title, description || null, thumbnail_url || null);
-  
-  res.json({ id: result.lastInsertRowid, title, description, thumbnail_url });
+app.post('/api/courses', verifyToken, requireAdmin, async (req, res) => {
+  try {
+    const { title, description, thumbnail_url } = req.body;
+    const course = await dbHelpers.createCourse({ title, description, thumbnailUrl: thumbnail_url });
+    res.json(course);
+  } catch (error) {
+    console.error('[Courses] Create error:', error);
+    res.status(500).json({ error: 'Failed to create course' });
+  }
 });
 
-app.put('/api/courses/:id', verifyToken, requireAdmin, (req, res) => {
-  const { title, description, thumbnail_url } = req.body;
-  
-  db.prepare(
-    'UPDATE courses SET title = ?, description = ?, thumbnail_url = ? WHERE id = ?'
-  ).run(title, description, thumbnail_url, req.params.id);
-  
-  res.json({ success: true });
+app.put('/api/courses/:id', verifyToken, requireAdmin, async (req, res) => {
+  try {
+    const { title, description, thumbnail_url } = req.body;
+    await dbHelpers.updateCourse(req.params.id, { title, description, thumbnailUrl: thumbnail_url });
+    res.json({ success: true });
+  } catch (error) {
+    console.error('[Courses] Update error:', error);
+    res.status(500).json({ error: 'Failed to update course' });
+  }
 });
 
-app.delete('/api/courses/:id', verifyToken, requireAdmin, (req, res) => {
-  db.prepare('DELETE FROM courses WHERE id = ?').run(req.params.id);
-  res.json({ success: true });
+app.delete('/api/courses/:id', verifyToken, requireAdmin, async (req, res) => {
+  try {
+    await dbHelpers.deleteCourse(req.params.id);
+    res.json({ success: true });
+  } catch (error) {
+    console.error('[Courses] Delete error:', error);
+    res.status(500).json({ error: 'Failed to delete course' });
+  }
 });
 
-app.get('/api/courses/:courseId/lessons', verifyToken, (req, res) => {
-  const lessons = db.prepare(`
-    SELECT l.*, 
-           COALESCE(lp.completed, 0) as completed
-    FROM lessons l
-    LEFT JOIN lesson_progress lp ON l.id = lp.lesson_id AND lp.user_id = ?
-    WHERE l.course_id = ?
-    ORDER BY l.order_index, l.id
-  `).all(req.user.id, req.params.courseId);
-  
-  res.json(lessons);
+app.get('/api/courses/:courseId/lessons', verifyToken, async (req, res) => {
+  try {
+    const lessons = await dbHelpers.getLessonsWithProgress(req.user.id, req.params.courseId);
+    res.json(lessons);
+  } catch (error) {
+    console.error('[Lessons] Get error:', error);
+    res.status(500).json({ error: 'Failed to get lessons' });
+  }
 });
 
-app.post('/api/lessons', verifyToken, requireAdmin, (req, res) => {
-  const { course_id, title, description, youtube_video_id, order_index } = req.body;
-  
-  const result = db.prepare(
-    'INSERT INTO lessons (course_id, title, description, youtube_video_id, order_index) VALUES (?, ?, ?, ?, ?)'
-  ).run(course_id, title, description || null, youtube_video_id, order_index || 0);
-  
-  res.json({ id: result.lastInsertRowid, course_id, title, description, youtube_video_id, order_index });
+app.post('/api/lessons', verifyToken, requireAdmin, async (req, res) => {
+  try {
+    const { course_id, title, description, youtube_video_id, order_index } = req.body;
+    const lesson = await dbHelpers.createLesson({ 
+      courseId: course_id, 
+      title, 
+      description, 
+      youtubeVideoId: youtube_video_id, 
+      orderIndex: order_index || 0 
+    });
+    res.json(lesson);
+  } catch (error) {
+    console.error('[Lessons] Create error:', error);
+    res.status(500).json({ error: 'Failed to create lesson' });
+  }
 });
 
-app.put('/api/lessons/:id', verifyToken, requireAdmin, (req, res) => {
-  const { title, description, youtube_video_id, order_index } = req.body;
-  
-  db.prepare(
-    'UPDATE lessons SET title = ?, description = ?, youtube_video_id = ?, order_index = ? WHERE id = ?'
-  ).run(title, description, youtube_video_id, order_index, req.params.id);
-  
-  res.json({ success: true });
+app.put('/api/lessons/:id', verifyToken, requireAdmin, async (req, res) => {
+  try {
+    const { title, description, youtube_video_id, order_index } = req.body;
+    await dbHelpers.updateLesson(req.params.id, { title, description, youtubeVideoId: youtube_video_id, orderIndex: order_index });
+    res.json({ success: true });
+  } catch (error) {
+    console.error('[Lessons] Update error:', error);
+    res.status(500).json({ error: 'Failed to update lesson' });
+  }
 });
 
-app.delete('/api/lessons/:id', verifyToken, requireAdmin, (req, res) => {
-  db.prepare('DELETE FROM lessons WHERE id = ?').run(req.params.id);
-  res.json({ success: true });
+app.delete('/api/lessons/:id', verifyToken, requireAdmin, async (req, res) => {
+  try {
+    await dbHelpers.deleteLesson(req.params.id);
+    res.json({ success: true });
+  } catch (error) {
+    console.error('[Lessons] Delete error:', error);
+    res.status(500).json({ error: 'Failed to delete lesson' });
+  }
 });
 
-app.post('/api/lessons/:id/complete', verifyToken, (req, res) => {
-  const { completed } = req.body;
-  
-  if (completed) {
-    const currentLesson = db.prepare(
-      'SELECT id, course_id, order_index FROM lessons WHERE id = ?'
-    ).get(req.params.id);
+app.post('/api/lessons/:id/complete', verifyToken, async (req, res) => {
+  try {
+    const { completed } = req.body;
     
-    if (!currentLesson) {
-      return res.status(404).json({ error: 'Lesson not found' });
+    if (completed) {
+      const currentLesson = await dbHelpers.getLessonById(req.params.id);
+      
+      if (!currentLesson) {
+        return res.status(404).json({ error: 'Lesson not found' });
+      }
+      
+      const incompletePreviousLessonsCount = await dbHelpers.getIncompletePreviousLessons(
+        req.user.id, 
+        currentLesson.courseId, 
+        currentLesson.orderIndex
+      );
+      
+      if (incompletePreviousLessonsCount > 0) {
+        return res.status(400).json({ 
+          error: 'Você precisa concluir as aulas anteriores primeiro'
+        });
+      }
     }
     
-    const incompletePreviousLessons = db.prepare(`
-      SELECT l.id, l.title, l.order_index
-      FROM lessons l
-      LEFT JOIN lesson_progress lp ON l.id = lp.lesson_id AND lp.user_id = ?
-      WHERE l.course_id = ? 
-        AND l.order_index < ?
-        AND (lp.completed IS NULL OR lp.completed = 0)
-      ORDER BY l.order_index
-    `).all(req.user.id, currentLesson.course_id, currentLesson.order_index);
-    
-    if (incompletePreviousLessons.length > 0) {
-      return res.status(400).json({ 
-        error: 'Você precisa concluir as aulas anteriores primeiro',
-        nextLesson: incompletePreviousLessons[0]
-      });
+    if (completed) {
+      await dbHelpers.markLessonComplete(req.user.id, req.params.id);
     }
+    
+    res.json({ success: true });
+  } catch (error) {
+    console.error('[Lessons] Complete error:', error);
+    res.status(500).json({ error: 'Failed to update lesson progress' });
   }
-  
-  const existing = db.prepare(
-    'SELECT * FROM lesson_progress WHERE user_id = ? AND lesson_id = ?'
-  ).get(req.user.id, req.params.id);
-  
-  if (existing) {
-    db.prepare(
-      'UPDATE lesson_progress SET completed = ?, completed_at = ? WHERE user_id = ? AND lesson_id = ?'
-    ).run(completed ? 1 : 0, completed ? new Date().toISOString() : null, req.user.id, req.params.id);
-  } else {
-    db.prepare(
-      'INSERT INTO lesson_progress (user_id, lesson_id, completed, completed_at) VALUES (?, ?, ?, ?)'
-    ).run(req.user.id, req.params.id, completed ? 1 : 0, completed ? new Date().toISOString() : null);
-  }
-  
-  res.json({ success: true });
 });
 
-app.get('/api/chat/history/:agentType', verifyToken, checkSubscription(db), (req, res) => {
-  const history = db.prepare(
-    'SELECT * FROM ai_chat_history WHERE user_id = ? AND agent_type = ? ORDER BY created_at ASC'
-  ).all(req.user.id, req.params.agentType);
-  
-  res.json(history);
+app.get('/api/chat/history/:agentType', verifyToken, checkSubscription(db), async (req, res) => {
+  try {
+    const history = await dbHelpers.getChatHistory(req.user.id, req.params.agentType);
+    res.json(history);
+  } catch (error) {
+    console.error('[Chat History] Get error:', error);
+    res.status(500).json({ error: 'Failed to get chat history' });
+  }
 });
 
-app.post('/api/chat/history', verifyToken, checkSubscription(db), (req, res) => {
-  const { agent_type, role, content, image_url } = req.body;
-  
-  const result = db.prepare(
-    'INSERT INTO ai_chat_history (user_id, agent_type, role, content, image_url) VALUES (?, ?, ?, ?, ?)'
-  ).run(req.user.id, agent_type, role, content, image_url || null);
-  
-  res.json({ id: result.lastInsertRowid });
+app.post('/api/chat/history', verifyToken, checkSubscription(db), async (req, res) => {
+  try {
+    const { agent_type, role, content, image_url } = req.body;
+    const message = await dbHelpers.saveChatMessage(req.user.id, agent_type, role, content, image_url);
+    res.json(message);
+  } catch (error) {
+    console.error('[Chat History] Save error:', error);
+    res.status(500).json({ error: 'Failed to save chat message' });
+  }
 });
 
 app.post('/api/ai/openai-chat', verifyToken, checkSubscription(db), async (req, res) => {
